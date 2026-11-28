@@ -7,6 +7,7 @@ and do not require a live network.
 
 import asyncio
 import json
+import struct
 import unittest
 from unittest.mock import AsyncMock, Mock, call, patch
 
@@ -14,6 +15,7 @@ from pylan.core.discovery import (
     DEFAULT_DISCOVERY_TIMEOUT,
     DEFAULT_MULTICAST_GROUP,
     DEFAULT_MULTICAST_PORT,
+    MAX_SEQUENTIAL_SWEEP_HOSTS,
     MSG_TYPE_PROBE_REQUEST,
     SCAN_CONCURRENCY,
     DiscoveryEngine,
@@ -24,7 +26,7 @@ from pylan.core.models import (
     HttpChannel,
     ProtocolType,
 )
-from pylan.core.protocol import pack_message
+from pylan.core.protocol import HEADER_FORMAT, pack_message
 
 
 def make_response(fingerprint="peer-fingerprint", **overrides):
@@ -203,6 +205,23 @@ class TestDiscoveryEngineAsync(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsNone(result)
 
+    async def test_probe_rejects_oversized_response_frame(self):
+        """Abort safely when probe response exceeds max frame size."""
+        reader = asyncio.StreamReader()
+        reader.feed_data(struct.pack(HEADER_FORMAT, 12, 0xFFFFFFFF))
+        writer = self.make_writer()
+
+        with patch(
+            "pylan.core.discovery.asyncio.open_connection",
+            new=AsyncMock(return_value=(reader, writer)),
+        ):
+            result = await self.engine.probe("192.0.2.10", 44001)
+
+        self.assertIsNone(result)
+        self.assertEqual(self.engine.store.all_devices(), [])
+        writer.close.assert_called_once()
+        writer.wait_closed.assert_awaited_once()
+
     async def test_scan_subnet_probes_other_hosts_and_uses_port(self):
         """Probe the /24 hosts except the local address and retain matches."""
         discovered = Mock()
@@ -235,6 +254,39 @@ class TestDiscoveryEngineAsync(unittest.IsolatedAsyncioTestCase):
         )
         self.assertLessEqual(peak_concurrency, SCAN_CONCURRENCY)
         self.assertEqual(self.engine._active_subnet_scans, set())
+
+    async def test_scan_subnet_uses_arp_neighbors_and_slices_large_subnets(
+        self,
+    ):
+        """Include in-subnet ARP neighbors and cap >512 host sweeps."""
+        discovered = Mock()
+
+        async def probe(host, port):
+            self.assertEqual(port, 44000)
+            return discovered if host == "10.0.50.99" else None
+
+        with (
+            patch(
+                "pylan.core.discovery.get_arp_neighbors",
+                return_value={"10.0.50.99", "192.168.1.5", "10.0.0.1"},
+            ),
+            patch.object(
+                self.engine, "probe", side_effect=probe
+            ) as probe_mock,
+        ):
+            results = await self.engine.scan_subnet(
+                "10.0.0.1", netmask="255.255.0.0"
+            )
+
+        self.assertEqual(results, [discovered])
+        probed_hosts = {c.args[0] for c in probe_mock.await_args_list}
+        self.assertIn("10.0.50.99", probed_hosts)
+        self.assertNotIn("192.168.1.5", probed_hosts)
+        self.assertNotIn("10.0.0.1", probed_hosts)
+        # /23 slice (510 hosts) + 1 ARP neighbor outside slice (<= 512 + ARP)
+        self.assertLessEqual(
+            probe_mock.await_count, MAX_SEQUENTIAL_SWEEP_HOSTS + 1
+        )
 
     async def test_scan_subnet_skips_an_active_scan(self):
         """Avoid starting a second concurrent sweep for the same interface."""

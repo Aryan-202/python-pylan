@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Callable, Optional
 
 from pylan.core.discovery import (
     DiscoveryEngine,
@@ -35,19 +35,22 @@ from pylan.core.net import (
     get_default_interface_ip,
 )
 from pylan.core.protocol import (
-    HEADER_SIZE,
-    MSG_TYPE_TRANSFER_ACCEPT,
-    MSG_TYPE_TRANSFER_CHUNK,
-    MSG_TYPE_TRANSFER_COMPLETE,
     MSG_TYPE_TRANSFER_REJECT,
     MSG_TYPE_TRANSFER_REQUEST,
     pack_message,
-    unpack_header,
+    read_frame,
+)
+from pylan.core.transfer import (
+    DEFAULT_CHUNK_SIZE,
+    parse_transfer_request,
+    receive_file,
+    resolve_unique_path,
+    send_file,
 )
 
 logger = logging.getLogger(__name__)
 
-CHUNK_SIZE: int = 64 * 1024
+CHUNK_SIZE: int = DEFAULT_CHUNK_SIZE
 DEFAULT_TCP_PORT: int = 44000
 DEFAULT_TIMEOUT: float = 3.0
 
@@ -528,9 +531,7 @@ class AppState:
             pass
 
         try:
-            header_bytes = await reader.readexactly(HEADER_SIZE)
-            msg_type, length = unpack_header(header_bytes)
-            body = await reader.readexactly(length)
+            msg_type, body = await read_frame(reader)
 
             if msg_type == MSG_TYPE_PROBE_REQUEST:
                 engine = self.engine or DiscoveryEngine(
@@ -559,6 +560,28 @@ class AppState:
             except Exception:
                 pass
 
+    def _make_progress_callback(
+        self, item: TransferItem
+    ) -> Callable[[int, int], None]:
+        """Return a throttled progress callback updating a TransferItem."""
+        last_time = time.time()
+        last_bytes = 0
+
+        def on_progress(transferred_bytes: int, _total_bytes: int) -> None:
+            nonlocal last_time, last_bytes
+            now = time.time()
+            dt = now - last_time
+            if dt >= 0.25:
+                speed = (transferred_bytes - last_bytes) / dt
+                with self._lock:
+                    item.transferred_bytes = transferred_bytes
+                    item.speed_bps = speed
+                self.notify()
+                last_time = now
+                last_bytes = transferred_bytes
+
+        return on_progress
+
     async def _process_incoming_transfer(
         self,
         reader: asyncio.StreamReader,
@@ -567,35 +590,33 @@ class AppState:
         peer_address: str,
     ) -> None:
         """Negotiate and stream incoming file chunks with UI state updates."""
-        import json
-
-        meta: dict[str, Any] = {}
         try:
-            meta = json.loads(initial_body.decode("utf-8"))
-        except Exception:
+            metadata = parse_transfer_request(
+                initial_body, default_name="downloaded_file"
+            )
+        except Exception as exc:
             writer.write(
                 pack_message(
-                    MSG_TYPE_TRANSFER_REJECT, {"reason": "Malformed JSON"}
+                    MSG_TYPE_TRANSFER_REJECT, {"reason": str(exc)}
                 )
             )
             await writer.drain()
             return
 
-        raw_name = str(meta.get("file_name", "downloaded_file"))
-        file_name = Path(raw_name).name
-        file_size = int(meta.get("file_size", 0))
-        sender_alias = str(meta.get("alias", peer_address))
+        file_name = metadata.file_name
+        file_size = metadata.file_size or 0
+        sender_alias = metadata.sender_alias or peer_address
 
         transfer_id = uuid.uuid4().hex[:8]
         out_dir = Path(self.settings.download_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
-        target_path = str(out_dir / file_name)
+        target_path = resolve_unique_path(out_dir, file_name)
 
         item = TransferItem(
             id=transfer_id,
             direction=TransferDirection.RECEIVE,
             file_name=file_name,
-            file_path=target_path,
+            file_path=str(target_path),
             file_size=file_size,
             peer_alias=sender_alias,
             peer_address=peer_address,
@@ -640,41 +661,19 @@ class AppState:
             item.status = TransferStatus.TRANSFERRING
         self.notify()
 
-        writer.write(pack_message(MSG_TYPE_TRANSFER_ACCEPT, {}))
-        await writer.drain()
-
-        received_bytes = 0
-        last_time = time.time()
-        last_bytes = 0
-
         try:
-            with open(target_path, "wb") as f:
-                while True:
-                    h_bytes = await reader.readexactly(HEADER_SIZE)
-                    m_type, l_len = unpack_header(h_bytes)
-                    chunk_body = await reader.readexactly(l_len)
-
-                    if m_type == MSG_TYPE_TRANSFER_CHUNK:
-                        f.write(chunk_body)
-                        received_bytes += len(chunk_body)
-                        now = time.time()
-                        dt = now - last_time
-                        if dt >= 0.25:
-                            speed = (received_bytes - last_bytes) / dt
-                            with self._lock:
-                                item.transferred_bytes = received_bytes
-                                item.speed_bps = speed
-                            self.notify()
-                            last_time = now
-                            last_bytes = received_bytes
-
-                    elif m_type == MSG_TYPE_TRANSFER_COMPLETE:
-                        break
-                    else:
-                        break
-
+            result = await receive_file(
+                reader,
+                writer,
+                out_dir,
+                metadata,
+                on_progress=self._make_progress_callback(item),
+            )
             with self._lock:
-                item.transferred_bytes = received_bytes
+                if result.file_path is not None:
+                    item.file_path = str(result.file_path)
+                    item.file_name = result.file_name
+                item.transferred_bytes = result.bytes_transferred
                 item.status = TransferStatus.COMPLETED
                 item.speed_bps = 0.0
             self.notify()
@@ -683,6 +682,7 @@ class AppState:
             with self._lock:
                 item.status = TransferStatus.FAILED
                 item.error_message = str(exc)
+                item.speed_bps = 0.0
             self.notify()
 
     def accept_incoming(self, transfer_id: str) -> None:
@@ -789,75 +789,28 @@ class AppState:
         self.notify()
 
         try:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(host, port), timeout=8.0
-            )
-        except Exception as exc:
-            with self._lock:
-                item.status = TransferStatus.FAILED
-                item.error_message = f"Connection failed: {exc}"
-            self.notify()
-            return
-
-        try:
-            req = {
-                "file_name": item.file_name,
-                "file_size": item.file_size,
-                "alias": self.settings.device_alias,
-            }
-            writer.write(pack_message(MSG_TYPE_TRANSFER_REQUEST, req))
-            await writer.drain()
-
-            h_bytes = await asyncio.wait_for(
-                reader.readexactly(HEADER_SIZE), timeout=15.0
-            )
-            m_type, l_len = unpack_header(h_bytes)
-            resp_body = await asyncio.wait_for(
-                reader.readexactly(l_len), timeout=15.0
+            result = await send_file(
+                host,
+                port,
+                item.file_path,
+                sender_alias=self.settings.device_alias,
+                timeout=8.0,
+                handshake_timeout=15.0,
+                chunk_size=CHUNK_SIZE,
+                on_progress=self._make_progress_callback(item),
             )
 
-            if m_type != MSG_TYPE_TRANSFER_ACCEPT:
-                reason = "Rejected by recipient"
-                if m_type == MSG_TYPE_TRANSFER_REJECT:
-                    try:
-                        import json
-
-                        resp = json.loads(resp_body.decode("utf-8"))
-                        reason = resp.get("reason", reason)
-                    except Exception:
-                        pass
+            if not result.accepted:
+                reason = result.rejection_reason or "Rejected by recipient"
                 with self._lock:
                     item.status = TransferStatus.REJECTED
                     item.error_message = reason
+                    item.speed_bps = 0.0
                 self.notify()
                 return
 
-            sent_bytes = 0
-            last_time = time.time()
-            last_bytes = 0
-
-            with open(item.file_path, "rb") as f:
-                while chunk := f.read(CHUNK_SIZE):
-                    writer.write(pack_message(MSG_TYPE_TRANSFER_CHUNK, chunk))
-                    await writer.drain()
-                    sent_bytes += len(chunk)
-
-                    now = time.time()
-                    dt = now - last_time
-                    if dt >= 0.25:
-                        speed = (sent_bytes - last_bytes) / dt
-                        with self._lock:
-                            item.transferred_bytes = sent_bytes
-                            item.speed_bps = speed
-                        self.notify()
-                        last_time = now
-                        last_bytes = sent_bytes
-
-            writer.write(pack_message(MSG_TYPE_TRANSFER_COMPLETE, {}))
-            await writer.drain()
-
             with self._lock:
-                item.transferred_bytes = item.file_size
+                item.transferred_bytes = result.bytes_transferred
                 item.status = TransferStatus.COMPLETED
                 item.speed_bps = 0.0
             self.notify()
@@ -866,10 +819,5 @@ class AppState:
             with self._lock:
                 item.status = TransferStatus.FAILED
                 item.error_message = str(exc)
+                item.speed_bps = 0.0
             self.notify()
-        finally:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass

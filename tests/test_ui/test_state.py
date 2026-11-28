@@ -1,17 +1,30 @@
 """Unit tests for PyLan reactive state management and transfer models."""
 
+import asyncio
+import hashlib
+import json
 import os
+from pathlib import Path
+import struct
 import sys
 import tempfile
 import unittest
 from datetime import datetime
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from pylan.core.models import (
     DiscoveredDevice,
     HttpChannel,
     StatefulDevice,
+)
+from pylan.core.protocol import (
+    HEADER_FORMAT,
+    MSG_TYPE_TRANSFER_ACCEPT,
+    MSG_TYPE_TRANSFER_CHUNK,
+    MSG_TYPE_TRANSFER_COMPLETE,
+    MSG_TYPE_TRANSFER_REQUEST,
+    pack_message,
 )
 from pylan.ui.components import (
     FilePickerComponent,
@@ -376,3 +389,129 @@ class TestMainDispatch(unittest.TestCase):
         ) as mock_run:
             main()
             mock_run.assert_called_once()
+
+
+class TestAppStateTransfersAsync(unittest.IsolatedAsyncioTestCase):
+    """Verify AppState async framing bounds, atomic receive, and send flow."""
+
+    @staticmethod
+    def make_writer() -> MagicMock:
+        """Create an async-compatible mock StreamWriter."""
+        writer = MagicMock()
+        writer.drain = AsyncMock()
+        writer.wait_closed = AsyncMock()
+        writer.get_extra_info.return_value = ("192.0.2.50", 51000)
+        return writer
+
+    async def test_handle_client_connection_rejects_oversized_frame(
+        self,
+    ) -> None:
+        """Ignore oversized frames and close connection without allocating."""
+        state = AppState()
+        reader = asyncio.StreamReader()
+        reader.feed_data(
+            struct.pack(HEADER_FORMAT, MSG_TYPE_TRANSFER_REQUEST, 0xFFFFFFFF)
+        )
+        writer = self.make_writer()
+
+        await state._handle_client_connection(reader, writer)
+
+        writer.write.assert_not_called()
+        writer.close.assert_called_once()
+        writer.wait_closed.assert_awaited_once()
+
+    async def test_process_incoming_transfer_verifies_sha256_and_renames(
+        self,
+    ) -> None:
+        """Save accepted file atomically with collision suffix and SHA-256."""
+        payload = b"ui-transfer-content"
+        sha = hashlib.sha256(payload).hexdigest()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            existing = Path(tmpdir) / "photo.png"
+            existing.write_bytes(b"old")
+
+            settings = AppSettings(download_dir=tmpdir, auto_accept=True)
+            state = AppState(settings=settings)
+            reader = asyncio.StreamReader()
+            reader.feed_data(
+                pack_message(MSG_TYPE_TRANSFER_CHUNK, payload)
+                + pack_message(MSG_TYPE_TRANSFER_COMPLETE, {"sha256": sha})
+            )
+            writer = self.make_writer()
+            initial_body = json.dumps(
+                {
+                    "file_name": "photo.png",
+                    "file_size": len(payload),
+                    "alias": "Phone",
+                }
+            ).encode("utf-8")
+
+            await state._process_incoming_transfer(
+                reader, writer, initial_body, "192.0.2.50:51000"
+            )
+
+            self.assertEqual(existing.read_bytes(), b"old")
+            saved = Path(tmpdir) / "photo (1).png"
+            self.assertEqual(saved.read_bytes(), payload)
+            self.assertEqual(len(state.transfers), 1)
+            self.assertEqual(
+                state.transfers[0].status, TransferStatus.COMPLETED
+            )
+            self.assertEqual(state.transfers[0].file_path, str(saved))
+
+    async def test_process_incoming_transfer_checksum_failure_cleans_part(
+        self,
+    ) -> None:
+        """Mark transfer FAILED and remove .part on SHA-256 mismatch."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            settings = AppSettings(download_dir=tmpdir, auto_accept=True)
+            state = AppState(settings=settings)
+            reader = asyncio.StreamReader()
+            reader.feed_data(
+                pack_message(MSG_TYPE_TRANSFER_CHUNK, b"corrupt")
+                + pack_message(
+                    MSG_TYPE_TRANSFER_COMPLETE, {"sha256": "0" * 64}
+                )
+            )
+            writer = self.make_writer()
+            initial_body = json.dumps(
+                {"file_name": "bad.bin", "file_size": 7}
+            ).encode("utf-8")
+
+            await state._process_incoming_transfer(
+                reader, writer, initial_body, "192.0.2.50:51000"
+            )
+
+            self.assertEqual(list(Path(tmpdir).iterdir()), [])
+            self.assertEqual(
+                state.transfers[0].status, TransferStatus.FAILED
+            )
+
+    async def test_send_file_coro_uses_core_send_file(self) -> None:
+        """Transmit file via core send_file and update TransferItem status."""
+        payload = b"outbound ui file"
+        reader = asyncio.StreamReader()
+        reader.feed_data(pack_message(MSG_TYPE_TRANSFER_ACCEPT, {}))
+        writer = self.make_writer()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src = Path(tmpdir) / "out.txt"
+            src.write_bytes(payload)
+
+            state = AppState(settings=AppSettings(device_alias="MyPC"))
+            item = TransferItem(
+                id="send1",
+                direction=TransferDirection.SEND,
+                file_name="out.txt",
+                file_path=str(src),
+                file_size=len(payload),
+            )
+            with patch(
+                "pylan.core.transfer.asyncio.open_connection",
+                new=AsyncMock(return_value=(reader, writer)),
+            ):
+                await state._send_file_coro(item, "192.0.2.20", 44000)
+
+        self.assertEqual(item.status, TransferStatus.COMPLETED)
+        self.assertEqual(item.transferred_bytes, len(payload))

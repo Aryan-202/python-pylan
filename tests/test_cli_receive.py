@@ -1,7 +1,9 @@
 """Unit tests for receiver client handling and transfer storage."""
 
 import asyncio
+import hashlib
 import json
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -17,6 +19,7 @@ from pylan.cli.receive import (
     start_receiver_daemon,
 )
 from pylan.core.protocol import (
+    HEADER_FORMAT,
     HEADER_SIZE,
     MSG_TYPE_TRANSFER_ACCEPT,
     MSG_TYPE_TRANSFER_CHUNK,
@@ -83,6 +86,50 @@ class TestReceiveTransfer(unittest.IsolatedAsyncioTestCase):
         self.assertIn("reason", response_body)
         writer.drain.assert_awaited_once()
 
+    async def test_collision_appends_suffix_and_preserves_existing(self):
+        """Do not overwrite existing files; append (1) instead."""
+        payload = b"new contents"
+        sha = hashlib.sha256(payload).hexdigest()
+        reader = asyncio.StreamReader()
+        reader.feed_data(
+            pack_message(MSG_TYPE_TRANSFER_CHUNK, payload)
+            + pack_message(MSG_TYPE_TRANSFER_COMPLETE, {"sha256": sha})
+        )
+        writer = self.make_writer()
+        metadata = json.dumps(
+            {"file_name": "received.txt", "file_size": len(payload)}
+        ).encode("utf-8")
+
+        with tempfile.TemporaryDirectory() as directory:
+            existing = Path(directory) / "received.txt"
+            existing.write_bytes(b"keep me")
+
+            await handle_transfer(reader, writer, metadata, directory)
+
+            self.assertEqual(existing.read_bytes(), b"keep me")
+            renamed = Path(directory) / "received (1).txt"
+            self.assertEqual(renamed.read_bytes(), payload)
+
+    async def test_checksum_mismatch_rejects_and_cleans_part_file(self):
+        """Delete partial file and reject when SHA-256 verification fails."""
+        reader = asyncio.StreamReader()
+        reader.feed_data(
+            pack_message(MSG_TYPE_TRANSFER_CHUNK, b"corrupt")
+            + pack_message(MSG_TYPE_TRANSFER_COMPLETE, {"sha256": "f" * 64})
+        )
+        writer = self.make_writer()
+        metadata = json.dumps(
+            {"file_name": "bad.txt", "file_size": 7}
+        ).encode("utf-8")
+
+        with tempfile.TemporaryDirectory() as directory:
+            await handle_transfer(reader, writer, metadata, directory)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+        last_frame = writer.write.call_args_list[-1].args[0]
+        last_type, _ = unpack_header(last_frame[:HEADER_SIZE])
+        self.assertEqual(last_type, MSG_TYPE_TRANSFER_REJECT)
+
 
 class TestHandleClient(unittest.IsolatedAsyncioTestCase):
     """Verify dispatch and cleanup for incoming TCP client messages."""
@@ -141,6 +188,20 @@ class TestHandleClient(unittest.IsolatedAsyncioTestCase):
         """Close unsupported messages without writing a response."""
         reader = asyncio.StreamReader()
         reader.feed_data(pack_message(99, {}))
+        writer = self.make_writer()
+
+        await handle_client(reader, writer, Mock(), "unused-output")
+
+        writer.write.assert_not_called()
+        writer.close.assert_called_once()
+        writer.wait_closed.assert_awaited_once()
+
+    async def test_oversized_frame_header_closes_connection_safely(self):
+        """Reject frames exceeding MAX_FRAME_SIZE without allocating body."""
+        reader = asyncio.StreamReader()
+        reader.feed_data(
+            struct.pack(HEADER_FORMAT, MSG_TYPE_TRANSFER_REQUEST, 0xFFFFFFFF)
+        )
         writer = self.make_writer()
 
         await handle_client(reader, writer, Mock(), "unused-output")

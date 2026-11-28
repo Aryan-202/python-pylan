@@ -1,27 +1,23 @@
 """Send files to a discovered PyLan peer node."""
 
 import asyncio
-import json
+from contextlib import ExitStack
 import logging
 import os
+from typing import Any, Optional
 
 import click
 
-from pylan.core.protocol import (
-    HEADER_SIZE,
-    MSG_TYPE_TRANSFER_ACCEPT,
-    MSG_TYPE_TRANSFER_CHUNK,
-    MSG_TYPE_TRANSFER_COMPLETE,
-    MSG_TYPE_TRANSFER_REJECT,
-    MSG_TYPE_TRANSFER_REQUEST,
-    pack_message,
-    unpack_header,
+from pylan.core.transfer import (
+    DEFAULT_CHUNK_SIZE,
+    DEFAULT_TRANSFER_TIMEOUT,
+    send_file,
 )
 
 logger = logging.getLogger(__name__)
 
-CHUNK_SIZE = 64 * 1024  # 64 KB per network chunk
-NETWORK_TIMEOUT = 10.0  # 10s timeout for handshakes
+CHUNK_SIZE = DEFAULT_CHUNK_SIZE  # 64 KB per network chunk
+NETWORK_TIMEOUT = DEFAULT_TRANSFER_TIMEOUT  # 10s timeout for handshakes
 
 
 async def execute_transfer(host: str, port: int, file_path: str) -> None:
@@ -32,76 +28,54 @@ async def execute_transfer(host: str, port: int, file_path: str) -> None:
         port: Destination TCP port.
         file_path: Local filesystem path to the file to transmit.
     """
-    if not os.path.isfile(file_path):
-        raise FileNotFoundError(f"File not found: {file_path}")
-
     file_name = os.path.basename(file_path)
-    file_size = os.path.getsize(file_path)
+    reported = 0
 
-    try:
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(host, port),
+    with ExitStack() as stack:
+        bar: Optional[Any] = None
+
+        def on_progress(sent_bytes: int, total_bytes: int) -> None:
+            nonlocal bar, reported
+            if bar is None:
+                bar = stack.enter_context(
+                    click.progressbar(
+                        length=total_bytes,
+                        label=f"Sending {file_name}",
+                    )
+                )
+            delta = sent_bytes - reported
+            if delta > 0:
+                bar.update(delta)
+                reported = sent_bytes
+
+        result = await send_file(
+            host,
+            port,
+            file_path,
             timeout=NETWORK_TIMEOUT,
-        )
-    except (OSError, asyncio.TimeoutError) as exc:
-        message = f"Could not connect to {host}:{port}: {exc}"
-        raise ConnectionError(message) from exc
-
-    try:
-        request_payload = {
-            "file_name": file_name,
-            "file_size": file_size,
-        }
-        writer.write(pack_message(MSG_TYPE_TRANSFER_REQUEST, request_payload))
-        await writer.drain()
-
-        header_bytes = await asyncio.wait_for(
-            reader.readexactly(HEADER_SIZE),
-            timeout=NETWORK_TIMEOUT,
-        )
-        msg_type, length = unpack_header(header_bytes)
-        body = await asyncio.wait_for(
-            reader.readexactly(length),
-            timeout=NETWORK_TIMEOUT,
+            handshake_timeout=NETWORK_TIMEOUT,
+            chunk_size=CHUNK_SIZE,
+            on_progress=on_progress,
         )
 
-        if msg_type != MSG_TYPE_TRANSFER_ACCEPT:
-            if msg_type == MSG_TYPE_TRANSFER_REJECT:
-                try:
-                    response = json.loads(body.decode("utf-8"))
-                    reason = response.get("reason", "unknown")
-                except Exception:
-                    reason = "rejected by receiver"
-                click.secho(f"Transfer rejected: {reason}", fg="red")
-            else:
-                click.secho(f"Unexpected response code: {msg_type}", fg="red")
-            return
+    if not result.accepted:
+        if result.unexpected_response_type is not None:
+            click.secho(
+                f"Unexpected response code: {result.unexpected_response_type}",
+                fg="red",
+            )
+        else:
+            click.secho(
+                f"Transfer rejected: {result.rejection_reason or 'unknown'}",
+                fg="red",
+            )
+        return
 
-        with open(file_path, "rb") as f, click.progressbar(
-            length=file_size,
-            label=f"Sending {file_name}",
-        ) as bar:
-            while chunk := f.read(CHUNK_SIZE):
-                writer.write(pack_message(MSG_TYPE_TRANSFER_CHUNK, chunk))
-                await writer.drain()
-                bar.update(len(chunk))
-
-        writer.write(pack_message(MSG_TYPE_TRANSFER_COMPLETE, {}))
-        await writer.drain()
-
-        click.secho(
-            f"\nSuccessfully sent {file_name} ({file_size} bytes) "
-            f"to {host}:{port}",
-            fg="green",
-        )
-
-    except (asyncio.IncompleteReadError, ConnectionResetError) as exc:
-        raise ConnectionError(
-            "Peer disconnected prematurely during transfer."
-        ) from exc
-    finally:
-        writer.close()
-        await writer.wait_closed()
+    click.secho(
+        f"\nSuccessfully sent {result.file_name} ({result.file_size} bytes) "
+        f"to {host}:{port}",
+        fg="green",
+    )
 
 
 @click.command()

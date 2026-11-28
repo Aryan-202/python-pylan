@@ -1,6 +1,7 @@
 """Unit tests for the send command and asynchronous file transfer helper."""
 
 import asyncio
+import hashlib
 import json
 import tempfile
 import unittest
@@ -76,6 +77,14 @@ class TestExecuteTransfer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             b"".join(frame[HEADER_SIZE:] for frame in frames[1:3]),
             content,
+        )
+        complete_size = unpack_header(frames[3][:HEADER_SIZE])[1]
+        complete_body = json.loads(
+            frames[3][HEADER_SIZE:HEADER_SIZE + complete_size]
+        )
+        self.assertEqual(
+            complete_body,
+            {"sha256": hashlib.sha256(content).hexdigest()},
         )
         open_connection.assert_awaited_once_with("192.0.2.5", 44000)
         self.assertEqual(writer.drain.await_count, 4)

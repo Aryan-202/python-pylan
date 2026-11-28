@@ -25,7 +25,7 @@ from pylan.core.models import (
     ProtocolType,
     StatefulDevice,
 )
-from pylan.core.protocol import HEADER_SIZE, pack_message, unpack_header
+from pylan.core.protocol import pack_message, read_frame
 from pylan.core.net import get_active_interface_details, get_arp_neighbors
 
 logger = logging.getLogger(__name__)
@@ -292,14 +292,7 @@ class DiscoveryEngine:
             writer.write(request_data)
             await writer.drain()
 
-            header_bytes = await asyncio.wait_for(
-                reader.readexactly(HEADER_SIZE), timeout=self.timeout
-            )
-            _, length = unpack_header(header_bytes)
-
-            body_bytes = await asyncio.wait_for(
-                reader.readexactly(length), timeout=self.timeout
-            )
+            _, body_bytes = await read_frame(reader, timeout=self.timeout)
             response = json.loads(body_bytes.decode("utf-8"))
 
             peer_fp = response.get("fingerprint")
@@ -419,7 +412,7 @@ class DiscoveryEngine:
                 return await self.probe(ip_str, target_port)
 
         try:
-            tasks = [_bounded_probe(str(ip)) for ip in network.hosts()]
+            tasks = [_bounded_probe(str(ip)) for ip in sorted(target_ips)]
             results = await asyncio.gather(*tasks)
             return [d for d in results if d is not None]
         finally:
