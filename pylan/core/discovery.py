@@ -155,7 +155,7 @@ class DiscoveryEngine:
         """
         return {
             "alias": self.alias,
-            "version": "0.0.2",
+            "version": "0.0.3",
             "device_model": self.device_model,
             "device_type": self.device_type,
             "fingerprint": self.fingerprint,

@@ -11,4 +11,4 @@ project's GitHub releases:
     https://github.com/aryan-202/python-pylan
 """
 
-__version__ = "0.0.2"
+__version__ = "0.0.3"

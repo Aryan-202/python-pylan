@@ -98,7 +98,7 @@ class TestDiscoveryEngine(unittest.TestCase):
             engine.get_announcement_payload(),
             {
                 "alias": "Workstation",
-                "version": "0.0.2",
+                "version": "0.0.3",
                 "device_model": "Model Y",
                 "device_type": "desktop",
                 "fingerprint": "local-fingerprint",

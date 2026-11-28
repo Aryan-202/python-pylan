@@ -11,7 +11,7 @@ Subpackages:
     ui: Flet desktop and web graphical user interface module.
 """
 
-__version__: str = "0.0.2"
+__version__: str = "0.0.3"
 
 __all__: list[str] = [
     "__version__",
